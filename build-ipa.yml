@@ -1,0 +1,88 @@
+name: Build IPA
+
+# Standalone workflow: unpacks the ClassiClient source zip that lives in this repository
+# and compiles it into an unsigned iOS .ipa (arm64) on a macOS runner.
+#
+# Repo layout expected:
+#   ClassiClient-iOS.zip              <- the source archive (any *.zip containing misc/ios/Makefile works)
+#   .github/workflows/build-ipa.yml   <- this file
+
+on:
+  workflow_dispatch:
+    inputs:
+      zip_path:
+        description: "Path of the source zip inside the repo (leave empty to auto-detect)"
+        required: false
+        default: ""
+      min_ios:
+        description: "Minimum iOS version"
+        required: false
+        default: "12.0"
+  push:
+    paths:
+      - "*.zip"
+      - ".github/workflows/build-ipa.yml"
+
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Unpack source zip
+        id: unpack
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIP="${{ github.event.inputs.zip_path }}"
+          if [ -z "$ZIP" ]; then
+            ZIP="$(ls -1t ./*.zip 2>/dev/null | head -n 1 || true)"
+          fi
+          if [ -z "$ZIP" ] || [ ! -f "$ZIP" ]; then
+            echo "::error::No source zip found. Commit ClassiClient-iOS.zip to the repo root or pass zip_path."
+            exit 1
+          fi
+          echo "Using archive: $ZIP"
+          rm -rf _src && mkdir _src
+          unzip -q "$ZIP" -d _src
+          MK="$(find _src -path '*/misc/ios/Makefile' -print -quit)"
+          if [ -z "$MK" ]; then
+            echo "::error::misc/ios/Makefile not found in archive"
+            exit 1
+          fi
+          ROOT="$(cd "$(dirname "$MK")/../.." && pwd)"
+          echo "Source root: $ROOT"
+          echo "root=$ROOT" >> "$GITHUB_OUTPUT"
+
+      - name: Show toolchain
+        run: |
+          xcode-select -p
+          xcodebuild -version
+          xcodebuild -showsdks | grep -i iphoneos || true
+
+      - name: Compile (arm64)
+        working-directory: ${{ steps.unpack.outputs.root }}
+        env:
+          MIN_IOS: ${{ github.event.inputs.min_ios }}
+        run: |
+          make ios ARM64_ONLY=1 IOS_MIN_VERSION="${MIN_IOS:-12.0}"
+          ls -la ./*.ipa
+
+      - name: Collect IPA
+        run: |
+          mkdir -p dist
+          cp "${{ steps.unpack.outputs.root }}"/ClassiCube-iPhoneOS.ipa dist/ClassiClient.ipa
+          ls -la dist
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: ClassiClient-ipa
+          path: dist/ClassiClient.ipa
+          if-no-files-found: error
